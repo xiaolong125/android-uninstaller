@@ -55,6 +55,49 @@ import Foundation
         do { _ = try ADBEngine(adb: slow, jar: root).run([], timeout: 0.1); fatalError("Timeout missing") }
         catch { precondition(error.localizedDescription.contains("超时")); precondition(Date().timeIntervalSince(start) < 4) }
         passed += 1
+        // Parse multi-user / phone clone output from `pm list users`.
+        let parsedUsers = ADBEngine.parseUsers("""
+        Users:
+            UserInfo{0:机主:c13} running
+            UserInfo{10:手机分身:10} running
+            UserInfo{999:XSpace:800010}
+        """)
+        precondition(parsedUsers.count == 3, "Expected 3 users")
+        precondition(parsedUsers[0].id == 0 && parsedUsers[0].name == "机主" && parsedUsers[0].running)
+        precondition(parsedUsers[1].id == 10 && parsedUsers[1].name == "手机分身" && parsedUsers[1].running)
+        precondition(parsedUsers[2].id == 999 && parsedUsers[2].name == "XSpace" && !parsedUsers[2].running)
+        passed += 1
+        // Uninstall from a secondary user (e.g., phone clone user 10) must pass --user 10 and userId 10.
+        let cloneFolder = root.appendingPathComponent("clone_user")
+        try FileManager.default.createDirectory(at: cloneFolder, withIntermediateDirectories: true)
+        let cloneMock = cloneFolder.appendingPathComponent("adb")
+        let cloneScript = """
+        #!/bin/sh
+        cd "$(dirname "$0")"
+        echo "$*" >> calls
+        case "$*" in
+          *"pm list packages --user 10"*)
+            if [ ! -f queried ]; then touch queried; echo package:com.example.clone; fi ;;
+        esac
+        """
+        try cloneScript.write(to: cloneMock, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cloneMock.path)
+        let cloneEngine = ADBEngine(adb: cloneMock, jar: cloneFolder.appendingPathComponent("tool.jar"))
+        let cloneMsg = try cloneEngine.uninstall(serial: "test-device", package: "com.example.clone", userId: 10)
+        precondition(cloneMsg.contains("用户 10"))
+        let cloneCalls = try String(contentsOf: cloneFolder.appendingPathComponent("calls"), encoding: .utf8)
+        precondition(cloneCalls.contains("pm list packages --user 10 com.example.clone"))
+        precondition(cloneCalls.contains("UninstallForUser0 com.example.clone 10"))
+        passed += 1
+        // Parse `adb track-devices` length-prefixed frames across partial reads.
+        var trackBuffer = Data("0000001012345678\t".utf8)
+        let firstBatch = ADBDeviceTracker.drainFrames(from: &trackBuffer)
+        precondition(firstBatch == [""], "Expected empty initial frame")
+        trackBuffer.append(Data("device\n0000".utf8))
+        let secondBatch = ADBDeviceTracker.drainFrames(from: &trackBuffer)
+        precondition(secondBatch == ["12345678\tdevice\n", ""], "Expected device connect + disconnect frames")
+        precondition(trackBuffer.isEmpty)
+        passed += 1
         print("PASS: \(passed) workflow tests; no Android device used.")
     }
 }

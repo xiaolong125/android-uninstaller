@@ -20,7 +20,10 @@ public final class MainActivity extends androidx.appcompat.app.AppCompatActivity
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ArrayList<AppEntry> apps = new ArrayList<>(), visible = new ArrayList<>();
+    private final ArrayList<PackageRules.UserProfile> users = new ArrayList<>();
     private final StringBuilder logs = new StringBuilder();
+    private final int currentUserId = android.os.Process.myUid() / 100000;
+    private int selectedUserId = currentUserId;
     private TextView shizukuState, result, count;
     private EditText search;
     private Button authorize, refresh;
@@ -29,11 +32,12 @@ public final class MainActivity extends androidx.appcompat.app.AppCompatActivity
     private AppAdapter adapter;
     private IUninstallService service;
     private Shizuku.UserServiceArgs serviceArgs;
-    private boolean busy, binding, destroyed;
+    private boolean busy, binding, destroyed, updatingUserChips;
     private int GREEN, INK, muted, errorColor;
     private int appFilter;
     private TextView connectionHint;
-    private View empty;
+    private View empty, userBar;
+    private com.google.android.material.chip.ChipGroup userChips;
     private com.google.android.material.card.MaterialCardView connectionCard;
     private final Shizuku.OnBinderReceivedListener received = () -> main.post(this::updateConnection);
     private final Shizuku.OnBinderDeadListener died = () -> main.post(() -> { service = null; binding = false; updateConnection(); addLog("Shizuku 已断开，请重新启动后连接。"); });
@@ -51,6 +55,7 @@ public final class MainActivity extends androidx.appcompat.app.AppCompatActivity
                     int uid = service.getUid();
                     if (uid != 2000 && uid != 0) throw new SecurityException("服务权限异常：" + uid);
                     addLog("已连接卸载服务，UID=" + uid);
+                    loadUsers();
                 } catch (Exception e) { service = null; setResult("连接服务失败：" + e.getMessage(), true); }
                 updateConnection();
             });
@@ -133,6 +138,21 @@ public final class MainActivity extends androidx.appcompat.app.AppCompatActivity
         filters.setOnCheckedStateChangeListener((group, checked) -> {
             appFilter = checked.contains(R.id.filter_system) ? 2 : checked.contains(R.id.filter_user) ? 1 : 0; filter();
         });
+        userBar = findViewById(R.id.user_bar);
+        userChips = findViewById(R.id.user_chips);
+        userChips.setOnCheckedStateChangeListener((group, checked) -> {
+            if (updatingUserChips || checked.isEmpty()) return;
+            View chip = group.findViewById(checked.get(0));
+            if (chip == null || !(chip.getTag() instanceof Integer)) return;
+            int chosen = (Integer) chip.getTag();
+            if (chosen == selectedUserId) return;
+            selectedUserId = chosen;
+            updateConnection();
+            loadApps();
+        });
+        users.clear();
+        users.add(new PackageRules.UserProfile(currentUserId, currentUserId == 0 ? "主用户" : "当前分身", true));
+        renderUserChips();
         count = findViewById(R.id.count); refresh = findViewById(R.id.refresh); refresh.setOnClickListener(v -> loadApps());
         progress = findViewById(R.id.progress); result = findViewById(R.id.result); empty = findViewById(R.id.empty);
         list = findViewById(R.id.app_list); adapter = new AppAdapter(); list.setAdapter(adapter);
@@ -140,16 +160,70 @@ public final class MainActivity extends androidx.appcompat.app.AppCompatActivity
         list.setOnItemLongClickListener((p,v,position,id) -> { ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("包名",visible.get(position).pkg)); Toast.makeText(this,"包名已复制",Toast.LENGTH_SHORT).show(); return true; });
         androidx.core.view.ViewCompat.requestApplyInsets(root);
     }
-    private boolean ownerUser() { return android.os.Process.myUid()/100000 == 0; }
+    private PackageRules.UserProfile selectedUser() {
+        for (PackageRules.UserProfile u : users) if (u.id == selectedUserId) return u;
+        return new PackageRules.UserProfile(selectedUserId, selectedUserId == 0 ? "主用户" : "分身 / 子用户", true);
+    }
+    private boolean isProtectedApp(String pkg, int userId) {
+        if (!PackageRules.valid(pkg)) return true;
+        if (pkg.equals(getPackageName()) && userId == currentUserId) return true;
+        return pkg.equals("moe.shizuku.privileged.api") && (userId == currentUserId || userId == 0);
+    }
+    private void renderUserChips() {
+        if (userChips == null || userBar == null) return;
+        updatingUserChips = true;
+        userChips.removeAllViews();
+        int checkedId = View.NO_ID;
+        for (PackageRules.UserProfile user : users) {
+            com.google.android.material.chip.Chip chip = new com.google.android.material.chip.Chip(this);
+            chip.setId(View.generateViewId());
+            chip.setTag(user.id);
+            chip.setCheckable(true);
+            chip.setEnsureMinTouchTargetSize(true);
+            chip.setText(user.displayLabel());
+            chip.setEnabled(!busy);
+            if (user.id == selectedUserId) checkedId = chip.getId();
+            userChips.addView(chip);
+        }
+        if (checkedId != View.NO_ID) userChips.check(checkedId);
+        userBar.setVisibility(users.size() > 1 || currentUserId != 0 ? View.VISIBLE : View.GONE);
+        updatingUserChips = false;
+    }
+    private void loadUsers() {
+        IUninstallService target = service;
+        if (target == null) return;
+        worker.execute(() -> {
+            try {
+                String response = target.listUsers();
+                if (response == null || !response.startsWith("OK\n")) return;
+                List<PackageRules.UserProfile> loaded = PackageRules.parseSerializedUsers(response.substring(3));
+                if (loaded.isEmpty()) return;
+                main.post(() -> {
+                    if (destroyed) return;
+                    users.clear();
+                    users.addAll(loaded);
+                    boolean exists = false;
+                    for (PackageRules.UserProfile u : users) if (u.id == selectedUserId) { exists = true; break; }
+                    if (!exists) selectedUserId = users.get(0).id;
+                    renderUserChips();
+                    updateConnection();
+                    if (users.size() > 1) addLog("检测到 " + users.size() + " 个用户空间，可切换主用户或手机分身。");
+                });
+            } catch (Exception ignored) {}
+        });
+    }
     private void updateConnection() {
         if (destroyed) return;
         boolean alive = Shizuku.pingBinder();
-        String message = !ownerUser() ? "请在主用户（用户 0）中运行" : !alive ? "Shizuku 未运行" : binding ? "正在连接卸载服务…" : service != null ? "Shizuku 已连接 · 可卸载" : "Shizuku 已运行 · 请连接授权";
+        String message = !alive ? "Shizuku 未运行" : binding ? "正在连接卸载服务…" : service != null ? "Shizuku 已连接 · 可卸载" : "Shizuku 已运行 · 请连接授权";
         shizukuState.setText(message); shizukuState.setTextColor(service != null ? GREEN : INK);
-        connectionHint.setText(service != null ? "已授权 · 仅处理主用户下的应用" : "浏览无需授权，卸载前请连接 Shizuku");
+        String space = selectedUser().shortLabel();
+        connectionHint.setText(service != null
+            ? (users.size() > 1 ? "已授权 · 当前目标：" + space + "（可切换分身）" : "已授权 · 当前目标：" + space)
+            : "浏览当前空间无需授权，连接 Shizuku 后可卸载或切换手机分身");
         authorize.setText(service != null ? "已连接" : binding ? "连接中…" : "连接 / 授权");
         connectionCard.setCardBackgroundColor(getColor(service != null ? R.color.primary_container : R.color.secondary_container));
-        authorize.setEnabled(!busy && !binding && ownerUser() && service == null);
+        authorize.setEnabled(!busy && !binding && service == null);
     }
     private void openShizuku() {
         Intent launch = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
@@ -159,7 +233,7 @@ public final class MainActivity extends androidx.appcompat.app.AppCompatActivity
             .setPositiveButton("打开官网",(d,w) -> { try { startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://shizuku.rikka.app/download/"))); } catch (Exception e) { setResult("请访问 https://shizuku.rikka.app",true); } }).setNegativeButton("取消",null).show();
     }
     private void connect() {
-        if (busy || binding || !ownerUser()) return;
+        if (busy || binding) return;
         try {
             if (!Shizuku.pingBinder()) { setResult("请先打开并启动 Shizuku，再回来连接。",true); return; }
             if (Shizuku.isPreV11() || Shizuku.getVersion() < 13) { setResult("请升级到 Shizuku 13 或更新版本。",true); return; }
@@ -172,7 +246,15 @@ public final class MainActivity extends androidx.appcompat.app.AppCompatActivity
             main.postDelayed(() -> { if (!destroyed && binding) { binding=false; setResult("连接服务超时，请检查 Shizuku 并重试。",true); updateConnection(); } },15000);
         } catch (Exception e) { binding=false; setResult("连接失败："+e.getMessage(),true); updateConnection(); }
     }
-    private void setBusy(boolean value) { busy=value; refresh.setEnabled(!value); list.setEnabled(!value); progress.setVisibility(value?View.VISIBLE:View.INVISIBLE); if (empty != null) empty.setVisibility(!value && visible.isEmpty() ? View.VISIBLE : View.GONE); updateConnection(); }
+    private void setBusy(boolean value) {
+        busy=value; refresh.setEnabled(!value); list.setEnabled(!value);
+        progress.setVisibility(value?View.VISIBLE:View.INVISIBLE);
+        if (empty != null) empty.setVisibility(!value && visible.isEmpty() ? View.VISIBLE : View.GONE);
+        if (userChips != null) {
+            for (int i = 0; i < userChips.getChildCount(); i++) userChips.getChildAt(i).setEnabled(!value);
+        }
+        updateConnection();
+    }
     private void setResult(String message, boolean error) { result.setText(message); result.setTextColor(error?errorColor:muted); addLog(message); }
     private void addLog(String line) {
         logs.append(new java.text.SimpleDateFormat("HH:mm:ss",Locale.ROOT).format(new Date())).append("  ").append(line).append('\n');
@@ -180,19 +262,56 @@ public final class MainActivity extends androidx.appcompat.app.AppCompatActivity
     }
     private void loadApps() {
         if (busy) return;
-        if (!ownerUser()) { setResult("本工具只支持用户 0，请在主用户中安装运行。",true); return; }
-        setBusy(true); setResult("正在读取应用名称和图标…",false);
+        final int targetUserId = selectedUserId;
+        final String userLabel = selectedUser().shortLabel();
+        final IUninstallService targetService = service;
+        if (targetUserId != currentUserId && targetService == null) {
+            setResult("读取 " + userLabel + " 的应用需要先连接并授权 Shizuku。", true);
+            return;
+        }
+        setBusy(true); setResult("正在读取 " + userLabel + " 的应用名称和图标…",false);
         worker.execute(() -> {
             try {
                 PackageManager pm = getPackageManager(); ArrayList<AppEntry> loaded = new ArrayList<>();
-                for (ApplicationInfo info : pm.getInstalledApplications(0)) {
-                    String name; Bitmap icon = null;
-                    try { name=pm.getApplicationLabel(info).toString(); } catch (Exception e) { name=info.packageName; }
-                    try { Drawable drawable=pm.getApplicationIcon(info); icon=Bitmap.createBitmap(dp(40),dp(40),Bitmap.Config.ARGB_8888); drawable.setBounds(0,0,icon.getWidth(),icon.getHeight()); drawable.draw(new Canvas(icon)); } catch (Exception ignored) {}
-                    loaded.add(new AppEntry(info.packageName,name,icon,(info.flags&ApplicationInfo.FLAG_SYSTEM)!=0));
+                if (targetUserId == currentUserId) {
+                    for (ApplicationInfo info : pm.getInstalledApplications(0)) {
+                        String name; Bitmap icon = null;
+                        try { name=pm.getApplicationLabel(info).toString(); } catch (Exception e) { name=info.packageName; }
+                        try { Drawable drawable=pm.getApplicationIcon(info); icon=Bitmap.createBitmap(dp(40),dp(40),Bitmap.Config.ARGB_8888); drawable.setBounds(0,0,icon.getWidth(),icon.getHeight()); drawable.draw(new Canvas(icon)); } catch (Exception ignored) {}
+                        loaded.add(new AppEntry(info.packageName,name,icon,(info.flags&ApplicationInfo.FLAG_SYSTEM)!=0));
+                    }
+                } else {
+                    String response = targetService.listPackagesForUser(targetUserId);
+                    if (response == null || !response.startsWith("OK\n")) {
+                        String err = response != null && response.contains("\n") ? response.substring(response.indexOf('\n') + 1) : "无法读取该空间应用列表";
+                        throw new IllegalStateException(err);
+                    }
+                    String body = response.substring(3);
+                    for (String line : body.split("\\r?\\n")) {
+                        if (line.isEmpty()) continue;
+                        String[] parts = line.split("\t", 3);
+                        if (parts.length < 3) continue;
+                        String pkg = parts[0];
+                        boolean system = "1".equals(parts[1]);
+                        String name = parts[2].isEmpty() ? pkg : parts[2];
+                        Bitmap icon = null;
+                        try {
+                            Drawable drawable = pm.getApplicationIcon(pkg);
+                            icon = Bitmap.createBitmap(dp(40), dp(40), Bitmap.Config.ARGB_8888);
+                            drawable.setBounds(0, 0, icon.getWidth(), icon.getHeight());
+                            drawable.draw(new Canvas(icon));
+                        } catch (Exception ignored) {}
+                        if (icon == null) {
+                            try {
+                                byte[] png = targetService.getAppIcon(pkg, targetUserId);
+                                if (png != null && png.length > 0) icon = BitmapFactory.decodeByteArray(png, 0, png.length);
+                            } catch (Exception ignored) {}
+                        }
+                        loaded.add(new AppEntry(pkg, name, icon, system));
+                    }
                 }
                 Collator order = Collator.getInstance(); loaded.sort((a,b) -> order.compare(a.name,b.name));
-                main.post(() -> { if (destroyed) return; apps.clear(); apps.addAll(loaded); filter(); setBusy(false); setResult("已读取 "+apps.size()+" 个应用。点击应用卸载，长按复制包名。",false); });
+                main.post(() -> { if (destroyed) return; apps.clear(); apps.addAll(loaded); filter(); setBusy(false); setResult("已读取 " + userLabel + " 的 " + apps.size() + " 个应用。点击应用卸载，长按复制包名。",false); });
             } catch (Exception e) { main.post(() -> { if (!destroyed) { setBusy(false); setResult("读取失败："+e.getMessage(),true); } }); }
         });
     }
@@ -200,25 +319,28 @@ public final class MainActivity extends androidx.appcompat.app.AppCompatActivity
         visible.clear(); String query=search==null?"":search.getText().toString();
         for (AppEntry app: apps) if ((appFilter == 0 || (appFilter == 2) == app.system) && PackageRules.matches(app.name,app.pkg,query)) visible.add(app);
         if (adapter!=null) adapter.notifyDataSetChanged();
-        if (count!=null) count.setText("应用列表 · " + visible.size() + " / " + apps.size());
+        if (count!=null) count.setText(selectedUser().shortLabel() + " · " + visible.size() + " / " + apps.size());
         if (empty!=null) empty.setVisibility(!busy && visible.isEmpty() ? View.VISIBLE : View.GONE);
     }
     private void confirm(AppEntry app) {
         if (busy) return;
-        if (!PackageRules.valid(app.pkg) || app.pkg.equals(getPackageName()) || app.pkg.equals("moe.shizuku.privileged.api")) { setResult("此应用不能通过本工具卸载。",true); return; }
+        int targetUserId = selectedUserId;
+        if (isProtectedApp(app.pkg, targetUserId)) { setResult("此应用不能通过本工具卸载。",true); return; }
         if (service==null || !Shizuku.pingBinder()) { setResult("请先连接并授权 Shizuku。",true); return; }
+        String space = selectedUser().shortLabel();
         androidx.appcompat.app.AlertDialog dialog = new com.google.android.material.dialog.MaterialAlertDialogBuilder(this).setTitle("卸载“"+app.name+"”？")
-            .setMessage(app.pkg+"\n\n将卸载用户 0 下的此应用，并删除其应用数据。"+(app.system?"\n这是系统应用，卸载可能影响系统功能；系统分区中的本体可能仍保留。":"")+"\n\n此操作无法由本工具撤销。")
-            .setNegativeButton("取消",null).setPositiveButton("确认卸载",(d,w) -> uninstall(app)).show();
+            .setMessage("目标空间：" + selectedUser().displayLabel() + "\n包名：" + app.pkg + "\n\n将卸载 " + space + " 下的此应用，并删除该空间内的应用数据，不影响其他空间。"+(app.system?"\n这是系统应用，卸载可能影响系统功能；系统分区中的本体可能仍保留。":"")+"\n\n此操作无法由本工具撤销。")
+            .setNegativeButton("取消",null).setPositiveButton("确认卸载",(d,w) -> uninstall(app, targetUserId)).show();
         dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setTextColor(errorColor);
     }
-    private void uninstall(AppEntry app) {
+    private void uninstall(AppEntry app, int targetUserId) {
         if (busy || service==null) return;
         IUninstallService target=service;
-        setBusy(true); setResult("正在卸载并核对："+app.name+"\n"+app.pkg,false);
+        String space = selectedUser().shortLabel();
+        setBusy(true); setResult("正在卸载并核对（" + space + "）：" + app.name + "\n" + app.pkg,false);
         worker.execute(() -> {
             String outcome;
-            try { outcome=target.uninstall(app.pkg); } catch (Exception e) { outcome="ERROR\n服务已断开或调用失败，请刷新核对应用状态："+e.getMessage(); }
+            try { outcome=target.uninstallForUser(app.pkg, targetUserId); } catch (Exception e) { outcome="ERROR\n服务已断开或调用失败，请刷新核对应用状态："+e.getMessage(); }
             final String response=outcome;
             main.post(() -> {
                 if (destroyed) return;
@@ -255,7 +377,7 @@ public final class MainActivity extends androidx.appcompat.app.AppCompatActivity
             ImageView action = row.findViewById(R.id.app_action);
             AppEntry entry = visible.get(position);
             if(entry.icon!=null) icon.setImageBitmap(entry.icon); else icon.setImageResource(android.R.drawable.sym_def_app_icon);
-            boolean protectedApp = entry.pkg.equals(getPackageName()) || entry.pkg.equals("moe.shizuku.privileged.api") || !PackageRules.valid(entry.pkg);
+            boolean protectedApp = isProtectedApp(entry.pkg, selectedUserId);
             name.setText(entry.name); pkg.setText(entry.pkg);
             type.setText(protectedApp ? "受保护 · 不可卸载" : entry.system ? "系统应用" : "用户应用");
             action.setImageResource(protectedApp ? R.drawable.ic_shield : R.drawable.ic_delete);

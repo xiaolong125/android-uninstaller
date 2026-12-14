@@ -18,7 +18,7 @@ fi
 if [ ! -f Resources/AppIcon.icns ]; then
     swift -module-cache-path build/swift-cache tools/MakeIcon.swift build/AppIcon.iconset Resources/AppIcon.icns
 fi
-swiftc -swift-version 5 -O -module-cache-path build/swift-cache -target arm64-apple-macosx13.0 -framework SwiftUI -framework AppKit Engine.swift App.swift -o "$APP/Contents/MacOS/AndroidUninstaller"
+swiftc -swift-version 5 -O -module-cache-path build/swift-cache -target arm64-apple-macosx13.0 -framework SwiftUI -framework AppKit Engine.swift Theme.swift App.swift -o "$APP/Contents/MacOS/AndroidUninstaller"
 cp Resources/AppIcon.icns Resources/adb Resources/app-labels.jar Resources/uninstall-user0.jar Resources/ADB-NOTICE.txt "$APP/Contents/Resources/"
 chmod +x "$APP/Contents/Resources/adb"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -31,8 +31,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Android 卸载助手</string>
 <key>CFBundleDisplayName</key><string>Android 卸载助手</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.2.0</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>1.3.0</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
