@@ -144,12 +144,48 @@ class UninstallService(private val appContext: Context) : IUninstallService.Stub
         }
     }
 
+    override fun listRestorablePackagesForUser(userId: Int): String {
+        enforceCaller()
+        return try {
+            require(userId >= 0) { "无效的用户 ID：$userId" }
+            val pm = packageManager()
+            val localPm = appContext.packageManager
+            val infos = InstalledPackageState.getInstalledApplications(pm, userId, matchUninstalled = true)
+                .filter { InstalledPackageState.isRestorable(it) }
+            buildString {
+                append("OK\n")
+                for (info in infos) {
+                    val pkg = info.packageName ?: continue
+                    val label = runCatching { localPm.getApplicationLabel(info).toString() }.getOrDefault(pkg)
+                    val system = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    append(pkg).append('\t')
+                        .append(if (system) '1' else '0').append('\t')
+                        .append(PackageRules.sanitizeField(label)).append('\n')
+                }
+            }
+        } catch (error: Exception) {
+            val cause = (error as? InvocationTargetException)?.targetException ?: error
+            "ERROR\n${cause.javaClass.simpleName}: ${cause.message}"
+        }
+    }
+
+    override fun isRestorableForUser(pkg: String, userId: Int): Boolean {
+        enforceCaller()
+        if (!PackageRules.valid(pkg) || userId < 0) return false
+        return try {
+            val pm = packageManager()
+            InstalledPackageState.isRestorable(pm, pkg, userId)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     override fun getAppIcon(pkg: String, userId: Int): ByteArray? {
         enforceCaller()
         if (!PackageRules.valid(pkg) || userId < 0) return null
         return try {
             val pm = packageManager()
-            val info = InstalledPackageState.getApplicationInfo(pm, pkg, userId, matchUninstalled = false) ?: return null
+            val info = InstalledPackageState.getApplicationInfo(pm, pkg, userId, matchUninstalled = true) ?: return null
             val drawable = appContext.packageManager.getApplicationIcon(info)
             val bitmap = Bitmap.createBitmap(72, 72, Bitmap.Config.ARGB_8888)
             try {
@@ -243,5 +279,76 @@ class UninstallService(private val appContext: Context) : IUninstallService.Stub
             val cause = (error as? InvocationTargetException)?.targetException ?: error
             "ERROR\n${cause.javaClass.simpleName}: ${cause.message}"
         }
+    }
+
+    @Synchronized
+    override fun restoreForUser(pkg: String, userId: Int): String {
+        enforceCaller()
+        return try {
+            require(PackageRules.valid(pkg)) { "包名无效" }
+            require(userId >= 0) { "无效的用户 ID：$userId" }
+            val uid = Process.myUid()
+            if (uid != 2000 && uid != 0) throw SecurityException("服务未取得 shell 权限")
+            val pm = packageManager()
+            if (InstalledPackageState.isInstalled(pm, pkg, userId)) {
+                return "ALREADY_INSTALLED\n用户 $userId 已安装此应用，无需恢复。"
+            }
+            if (!InstalledPackageState.isRestorable(pm, pkg, userId)) {
+                return "ERROR\n未在设备上找到 $pkg 的可恢复安装包。"
+            }
+            val result = invokeInstallExisting(pm, pkg, userId)
+            check(result == 1) { "恢复未成功，系统返回 $result。" }
+            check(InstalledPackageState.isInstalled(pm, pkg, userId)) { "核对失败，用户 $userId 仍未安装此包。" }
+            "SUCCESS\n恢复成功，已确认用户 $userId 已重新安装 $pkg。"
+        } catch (error: Exception) {
+            val cause = (error as? InvocationTargetException)?.targetException ?: error
+            "ERROR\n${cause.javaClass.simpleName}: ${cause.message}"
+        }
+    }
+
+    private fun invokeInstallExisting(pm: Any, pkg: String, userId: Int): Int {
+        val api = Class.forName("android.content.pm.IPackageManager")
+        val installAllWhitelist = 0x00400000
+        val installReasonUser = 4
+        try {
+            val method = api.getMethod(
+                "installExistingPackageAsUser",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                List::class.java,
+            )
+            val firstTry = runCatching {
+                method.invoke(pm, pkg, userId, installAllWhitelist, installReasonUser, null) as Int
+            }.getOrNull()
+            if (firstTry == 1) return firstTry
+            return method.invoke(pm, pkg, userId, 0, installReasonUser, null) as Int
+        } catch (_: NoSuchMethodException) {
+            // Fall through to Android 9 signature.
+        }
+        try {
+            val method = api.getMethod(
+                "installExistingPackageAsUser",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            )
+            return method.invoke(pm, pkg, userId, 0, installReasonUser) as Int
+        } catch (_: NoSuchMethodException) {
+            // Fallback to `pm install-existing` if OEM changed IPackageManager signature.
+        }
+        val process = ProcessBuilder("pm", "install-existing", "--user", userId.toString(), pkg)
+            .redirectErrorStream(true)
+            .start()
+        val output = BufferedReader(InputStreamReader(process.inputStream)).use { it.readText() }.trim()
+        val finished = process.waitFor(25, TimeUnit.SECONDS)
+        if (!finished) {
+            process.destroyForcibly()
+            throw IllegalStateException("等待恢复结果超时，请刷新列表核对应用状态。")
+        }
+        if (process.exitValue() == 0) return 1
+        throw IllegalStateException(output.ifEmpty { "恢复命令退出码 ${process.exitValue()}" })
     }
 }

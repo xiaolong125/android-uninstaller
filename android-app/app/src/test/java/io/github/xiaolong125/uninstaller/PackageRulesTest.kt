@@ -62,4 +62,37 @@ class PackageRulesTest {
         assertEquals(0, users[0].id)
         assertEquals(10, users[1].id)
     }
+
+    @Test
+    fun identifiesRestorablePackages() {
+        val systemFlag = 1
+        assertTrue(PackageRules.isRestorable(systemFlag, "/system/priv-app/Browser/Browser.apk"))
+        assertTrue(PackageRules.isRestorable(0, "/data/app/com.example.app/base.apk"))
+        assertFalse(PackageRules.isRestorable(PackageRules.FLAG_INSTALLED or systemFlag, "/system/app/A/A.apk"))
+        assertFalse(PackageRules.isRestorable(PackageRules.FLAG_IS_DATA_ONLY, "/data/app/com.example.app/base.apk"))
+        assertFalse(PackageRules.isRestorable(systemFlag, null))
+        assertFalse(PackageRules.isRestorable(systemFlag, "   "))
+    }
+
+    @Test
+    fun parsesSerializedPackages() {
+        val items = PackageRules.parseSerializedPackages(
+            "com.example.sys\t1\t系统工具\ncom.example.user\t0\t\ninvalid_line\n",
+        )
+        assertEquals(2, items.size)
+        assertEquals("com.example.sys", items[0].pkg)
+        assertTrue(items[0].system)
+        assertEquals("系统工具", items[0].name)
+        assertEquals("com.example.user", items[1].pkg)
+        assertFalse(items[1].system)
+        assertEquals("com.example.user", items[1].name)
+    }
+
+    @Test
+    fun restorableFilterPlacedRightOfSystem() {
+        val filters = AppFilter.entries
+        val systemIndex = filters.indexOf(AppFilter.SYSTEM)
+        assertEquals(systemIndex + 1, filters.indexOf(AppFilter.RESTORABLE))
+        assertEquals("可恢复", AppFilter.RESTORABLE.label)
+    }
 }

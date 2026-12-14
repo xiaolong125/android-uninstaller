@@ -256,12 +256,13 @@ fun GradientAppTile(
     icon: ImageVector,
     size: Dp = 44.dp,
     warm: Boolean = false,
+    mint: Boolean = false,
 ) {
     val colors = LocalTaperColors.current
-    val brush = if (warm) {
-        Brush.linearGradient(listOf(colors.amber, colors.amber.copy(alpha = 0.72f)))
-    } else {
-        Brush.linearGradient(listOf(colors.blue, colors.tick))
+    val brush = when {
+        mint -> Brush.linearGradient(listOf(colors.mint, colors.mint.copy(alpha = 0.72f)))
+        warm -> Brush.linearGradient(listOf(colors.amber, colors.amber.copy(alpha = 0.72f)))
+        else -> Brush.linearGradient(listOf(colors.blue, colors.tick))
     }
     Box(
         modifier = Modifier
@@ -363,6 +364,33 @@ object AppIcons {
                 arcTo(2.5f, 2.5f, 0f, true, true, 16.2f, 6.2f)
                 moveTo(16.8f, 14.8f)
                 curveTo(18.9f, 15.2f, 20.5f, 16.8f, 20.5f, 19.2f)
+            }
+        }.build()
+    }
+
+    val Restore: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Restore",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4.5f, 9.5f)
+                verticalLineTo(5f)
+                moveTo(4.5f, 9.5f)
+                horizontalLineTo(9f)
+                moveTo(4.8f, 9.2f)
+                curveTo(6.0f, 6.2f, 8.8f, 4.2f, 12.2f, 4.2f)
+                curveTo(16.6f, 4.2f, 20.0f, 7.7f, 20.0f, 12.0f)
+                curveTo(20.0f, 16.3f, 16.5f, 19.8f, 12.2f, 19.8f)
+                curveTo(8.5f, 19.8f, 5.5f, 17.3f, 4.6f, 13.9f)
             }
         }.build()
     }

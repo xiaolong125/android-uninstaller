@@ -3,8 +3,17 @@ package io.github.xiaolong125.uninstaller
 import java.util.Locale
 
 object PackageRules {
+    const val FLAG_INSTALLED = 0x00800000
+    const val FLAG_IS_DATA_ONLY = 0x01000000
+
     private val userInfoRegex = Regex("""UserInfo\{(\d+):([^:]*):([^}]*)\}""")
     private val validPackageRegex = Regex("""^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$""")
+
+    data class SerializedPackage(
+        val pkg: String,
+        val system: Boolean,
+        val name: String,
+    )
 
     data class UserProfile(
         val id: Int,
@@ -64,6 +73,30 @@ object PackageRules {
                 UserProfile(id = id, name = parts[1], running = parts[2] == "1")
             }
             .sortedBy { it.id }
+            .toList()
+    }
+
+    @JvmStatic
+    fun isRestorable(flags: Int, sourceDir: String?): Boolean {
+        val installed = (flags and FLAG_INSTALLED) != 0
+        val dataOnly = (flags and FLAG_IS_DATA_ONLY) != 0
+        return !installed && !dataOnly && !sourceDir.isNullOrBlank()
+    }
+
+    @JvmStatic
+    fun parseSerializedPackages(payload: String?): List<SerializedPackage> {
+        if (payload.isNullOrEmpty()) return emptyList()
+        return payload.lineSequence()
+            .filter { it.isNotEmpty() }
+            .mapNotNull { line ->
+                val parts = line.split('\t', limit = 3)
+                if (parts.size < 3) return@mapNotNull null
+                val pkg = parts[0]
+                if (pkg.isEmpty()) return@mapNotNull null
+                val system = parts[1] == "1"
+                val name = parts[2].ifEmpty { pkg }
+                SerializedPackage(pkg = pkg, system = system, name = name)
+            }
             .toList()
     }
 
